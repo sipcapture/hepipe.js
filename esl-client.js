@@ -177,6 +177,10 @@ var eslConnect = function (host, port, pass, callback_preHep) {
       if (report_rtcp_events) {
         if (e.getHeader('Event-Name') == 'RECV_RTCP_MESSAGE' || e.getHeader('Event-Name') == 'SEND_RTCP_MESSAGE') {
           if (e.getHeader('Source0-SSRC') || e.getHeader('Source-SSRC')) {
+            if (isCorruptRTCP(e)) {
+              if (debug) console.log('Dropping corrupt RTCP Report', e.getHeader('Unique-ID'));
+              return;
+            }
             if (debug) console.log('Processing RTCP Report...', e);
             var message = getRTCPMessage(e, xcid, hep_id, hep_pass);
             callback_preHep(message);
@@ -224,9 +228,23 @@ var getMediaEndpoints = function (e, call) {
   };
 };
 
+var isCorruptRTCP = function (e) {
+  var call = getCachedCall(e) || {};
+  var recv = e.getHeader('Event-Name') == 'RECV_RTCP_MESSAGE';
+  var rate = parseInt(e.getHeader('RTP-Rate')) || 8000;
+  var jitter = parseInt(e.getHeader(recv ? 'Source0-Jitter' : 'Source-Jitter')) || 0;
+  if (jitter / rate > 10) return true;
+  var ntp = parseInt(e.getHeader('NTP-Most-Significant-Word')) || 0;
+  var lastNtp = recv ? call.recvNtp : call.sendNtp;
+  return !!(ntp && lastNtp && Math.abs(ntp - lastNtp) > 86400);
+};
+
 var getRTCPMessage = function (e, xcid, hep_id, hep_pass) {
   var call = getCachedCall(e);
   var media = getMediaEndpoints(e, call);
+  var packets = 0;
+  var octets = 0;
+  var packetsLost = 0;
 
   // If call not found in cache, create empty object
   if (!call) {
@@ -248,7 +266,7 @@ var getRTCPMessage = function (e, xcid, hep_id, hep_pass) {
       call.recvPackets = parseInt(e.getHeader('Sender-Packet-Count')) ;
       db.set(e.getHeader('Unique-ID'),call,ttl);
     }
-    if (!call.recvOctects) {
+    if (!call.recvOctets) {
       call.recvOctets = 0;
     }
     if (e.getHeader('Octect-Packet-Count')) {
@@ -262,6 +280,10 @@ var getRTCPMessage = function (e, xcid, hep_id, hep_pass) {
     if (e.getHeader('Source0-Lost')) {
       packetsLost = parseInt(e.getHeader('Source0-Lost'))  - call.recvPacketsLost;
       call.recvPacketsLost = parseInt(e.getHeader('Source0-Lost')) ;
+      db.set(e.getHeader('Unique-ID'),call,ttl);
+    }
+    if (e.getHeader('NTP-Most-Significant-Word')) {
+      call.recvNtp = parseInt(e.getHeader('NTP-Most-Significant-Word'));
       db.set(e.getHeader('Unique-ID'),call,ttl);
     }
     var ssrc = call.recvSSRC;
@@ -292,7 +314,7 @@ var getRTCPMessage = function (e, xcid, hep_id, hep_pass) {
       call.sendPackets = parseInt(e.getHeader('Sender-Packet-Count')) ;
       db.set(e.getHeader('Unique-ID'),call,ttl);
     }
-    if (!call.sendOctects) {
+    if (!call.sendOctets) {
       call.sendOctets = 0;
     }
     if (e.getHeader('Octect-Packet-Count')) {
@@ -306,6 +328,10 @@ var getRTCPMessage = function (e, xcid, hep_id, hep_pass) {
     if (e.getHeader('Source-Lost')) {
       packetsLost = parseInt(e.getHeader('Source-Lost')) - call.sendPacketsLost;
       call.sendPacketsLost = parseInt(e.getHeader('Source-Lost')) ;
+      db.set(e.getHeader('Unique-ID'),call,ttl);
+    }
+    if (e.getHeader('NTP-Most-Significant-Word')) {
+      call.sendNtp = parseInt(e.getHeader('NTP-Most-Significant-Word'));
       db.set(e.getHeader('Unique-ID'),call,ttl);
     }
     var ssrc = call.sendSSRC;
