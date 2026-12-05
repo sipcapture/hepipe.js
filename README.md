@@ -54,6 +54,18 @@ Ensure that the container can access the monitored log (e.g. via a Volume), and 
 | RECV_RTCP_MESSAGE | RTCP | 5 | 
 | CHANNEL_DESTROY | CUSTOM QoS | 99 |
 
+### Call Flow RTP streams (optional)
+
+Set `LP_URL` in `esl_config` to a HOMER Line Protocol write endpoint (e.g. `http://homer:8086/write?precision=ns`, with `allow_hep_sip_call` enabled; `precision=ns` is added if missing) to draw each answered leg's two RTP streams as arrows in HOMER's Call Flow, written on `CHANNEL_HANGUP_COMPLETE` and timestamped at call end:
+
+- inbound: packets received vs. packets the far end reported sending (RTCP sender reports), loss and MOS
+- outbound: packets sent, loss and jitter reported by the far end (RTCP receiver blocks), MOS
+- `NO AUDIO` when an answered leg sent or received no RTP
+
+Rows use `protocol=17` (UDP) and `data_extra.proto_type=35` (RTP), so Call Flow keeps the `method` text as the arrow label. Inbound jitter is not measured (reported as 0), so inbound MOS ignores jitter.
+
+Requires `report_rtcp_events: true` for loss, jitter and RTT.
+
 ### Correlation Headers
 
 ```Other-Leg-Unique-ID``` -> ```Unique-ID``` -> ```variable_sip_call_id```
