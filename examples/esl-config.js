@@ -15,6 +15,7 @@ var config = {
     report_rtcp_events: true,
     report_qos_events: true,
     report_custom_events: true
+    // LP_URL: 'http://homer:8086/write?precision=ns'
   }
 };
 

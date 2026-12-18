@@ -18,6 +18,8 @@ var report_call_events = false;
 var report_rtcp_events = false;
 var report_qos_events = false;
 var report_custom_events = false;
+var lp = null;
+var legs = new Receptacle({ max: 1048576 });
 var log = true;
 
 var hep_id;
@@ -39,6 +41,10 @@ module.exports = {
     report_qos_events = config.report_qos_events;
     report_custom_events = config.report_custom_events;
     debug = config.debug;
+    if (config.LP_URL) {
+      lp = require('./lp-client.js');
+      lp.init(config.LP_URL, debug);
+    }
     eslConnect(host, port, pass, callback_preHep);
   }
 };
@@ -184,8 +190,14 @@ var eslConnect = function (host, port, pass, callback_preHep) {
             if (debug) console.log('Processing RTCP Report...', e);
             var message = getRTCPMessage(e, xcid, hep_id, hep_pass);
             callback_preHep(message);
+            if (lp && e.getHeader('Event-Name') == 'RECV_RTCP_MESSAGE') trackRTCP(e);
           }
         }
+      }
+
+      if (lp && e.getHeader('Event-Name') == 'CHANNEL_HANGUP_COMPLETE') {
+        lp.write(getLadderLines(e));
+        legs.delete(e.getHeader('Unique-ID'));
       }
 
       if (report_qos_events) {
@@ -455,4 +467,131 @@ var getCallMessage = function (e, xcid, payload, hep_id, hep_pass) {
   };
 
   return message;
+};
+
+var trackRTCP = function (e) {
+  var id = e.getHeader('Unique-ID');
+  var leg = legs.get(id) || { ssrcChanges: 0 };
+  var at = parseInt(e.getHeader('Event-Date-Timestamp')) / 1e6;
+  var sent = parseInt(e.getHeader('Sender-Packet-Count')) || 0;
+  var ssrc = e.getHeader('SSRC');
+  if (sent > 0) {
+    if (leg.ssrc && leg.ssrc != ssrc) {
+      leg.ssrcChanges++;
+      leg.prev = null;
+    } else {
+      leg.prev = leg.last;
+    }
+    leg.ssrc = ssrc;
+    leg.last = { sent: sent, at: at };
+  }
+  var lost = parseInt(e.getHeader('Source0-Lost')) || 0;
+  leg.lost = lost > 0 && lost < 8388608 ? lost : 0;
+  leg.jitter = (parseInt(e.getHeader('Source0-Jitter')) || 0) / (parseInt(e.getHeader('RTP-Rate')) || 8000) * 1000;
+  leg.hasBlock = true;
+  var rtt = parseFloat(e.getHeader('Rtt0-Avg'));
+  if (rtt > 0 && rtt < 10) leg.rtt = rtt * 1000;
+  legs.set(id, leg, ttl);
+};
+
+var farEndSent = function (leg, at) {
+  if (!leg.last) return null;
+  var est = leg.last.sent;
+  if (leg.prev && leg.last.sent > leg.prev.sent && leg.last.at > leg.prev.at) {
+    var rate = (leg.last.sent - leg.prev.sent) / (leg.last.at - leg.prev.at);
+    est += rate * Math.min(Math.max(at - leg.last.at, 0), 10);
+  }
+  return Math.round(est);
+};
+
+var eModelMOS = function (jitter, loss, rtt) {
+  var lat = (rtt > 0 ? rtt : 10) + jitter * 2 + 10;
+  var r = lat < 160 ? 93.2 - lat / 40 : 93.2 - (lat - 120) / 10;
+  r = Math.max(0, Math.min(100, r - loss * 2.5));
+  return round(Math.min(4.7, 1 + 0.035 * r + 0.000007 * r * (r - 60) * (100 - r)));
+};
+
+var round = function (n) {
+  return Math.round(n * 100) / 100;
+};
+
+var pct = function (part, whole) {
+  return whole > 0 && part > 0 ? round(part / whole * 100) : 0;
+};
+
+var getStreams = function (e, leg) {
+  var v = function (name) { return e.getHeader('variable_' + name); };
+  var num = function (name) { return parseInt(v(name)) || 0; };
+  var rtt = leg.rtt ? Math.round(leg.rtt) : 0;
+  var judge = num('billsec') >= 2 && (v('rtp_audio_in_packet_count') != null || v('rtp_audio_out_packet_count') != null);
+  var base = { codec: v('rtp_use_codec_name') || '', srtp: v('rtp_has_crypto') || '', rtt_ms: rtt };
+
+  var inPk = num('rtp_audio_in_packet_count');
+  var stop = parseInt(e.getHeader('Event-Date-Timestamp')) / 1e6;
+  var sent = farEndSent(leg, stop - rtt / 2000);
+  var expected = sent == null ? inPk : Math.max(sent, inPk);
+  var inbound = Object.assign({ direction: 'inbound', packets: inPk, expected: expected, loss: pct(expected - inPk, expected), loss_known: sent != null, jitter_ms: 0 }, base);
+  if (leg.ssrcChanges) inbound.ssrc_changes = leg.ssrcChanges;
+
+  var outPk = num('rtp_audio_out_packet_count');
+  var outbound = Object.assign({ direction: 'outbound', packets: outPk, expected: outPk, loss: leg.hasBlock ? pct(leg.lost, outPk) : 0, loss_known: !!leg.hasBlock, jitter_ms: round(leg.jitter || 0) }, base);
+
+  [inbound, outbound].forEach(function (s) {
+    s.no_audio = judge && s.packets == 0;
+    s.mos = s.no_audio ? 1 : eModelMOS(s.jitter_ms, s.loss, rtt);
+  });
+  return [inbound, outbound];
+};
+
+var getLadderLabel = function (s) {
+  var t = 'RTP' + (s.codec ? ' ' + s.codec : '');
+  if (s.no_audio) return t + ' · NO AUDIO';
+  t += ' · ' + s.packets + ' pkts · loss ' + (s.loss_known ? s.loss.toFixed(2) + '%' : 'n/a');
+  if (s.jitter_ms > 0) t += ' · jit ' + s.jitter_ms.toFixed(1) + 'ms';
+  t += ' · MOS ' + s.mos.toFixed(2);
+  if (s.rtt_ms > 0) t += ' · RTT ' + s.rtt_ms + 'ms';
+  return t;
+};
+
+var getLadderPayload = function (s) {
+  return [
+    (s.no_audio ? 'NO-AUDIO ' : 'RTP ') + s.codec,
+    'MOS ' + s.mos.toFixed(2),
+    'loss ' + (s.loss_known ? s.loss.toFixed(2) + '%' : 'n/a'),
+    'jitter ' + (s.jitter_ms > 0 ? s.jitter_ms.toFixed(2) + 'ms' : 'n/a'),
+    'RTT ' + (s.rtt_ms > 0 ? s.rtt_ms + 'ms' : 'n/a'),
+    'pkts ' + s.packets + '/' + s.expected,
+    'SRTP ' + (s.srtp || 'none')
+  ].join(' | ');
+};
+
+var getLadderLines = function (e) {
+  var answered = e.getHeader('variable_answer_uepoch');
+  var cid = e.getHeader('variable_sip_call_id');
+  if (!(parseInt(answered) > 0) || !cid) return [];
+  var ended = parseInt(e.getHeader('variable_end_uepoch')) > 0 ? e.getHeader('variable_end_uepoch') : e.getHeader('Event-Date-Timestamp');
+  var media = getMediaEndpoints(e, getCachedCall(e));
+  var streams = getStreams(e, legs.get(e.getHeader('Unique-ID')) || {});
+  var ends = [
+    [media.remoteMediaIp, media.remoteMediaPort, media.localMediaIp, media.localMediaPort],
+    [media.localMediaIp, media.localMediaPort, media.remoteMediaIp, media.remoteMediaPort]
+  ];
+  return streams.map(function (s, i) {
+    var fields = [
+      'session_id=' + lp.escape(cid),
+      'cid=' + lp.escape(cid),
+      'caller=' + lp.escape(e.getHeader('Caller-Caller-ID-Number')),
+      'callee=' + lp.escape(e.getHeader('Caller-Destination-Number')),
+      'src_ip=' + lp.escape(ends[i][0]),
+      'src_port=' + (parseInt(ends[i][1]) || 0) + 'i',
+      'dst_ip=' + lp.escape(ends[i][2]),
+      'dst_port=' + (parseInt(ends[i][3]) || 0) + 'i',
+      'method=' + lp.escape(getLadderLabel(s)),
+      'protocol=17i',
+      'node_id=' + lp.escape(hep_id),
+      'payload=' + lp.escape(getLadderPayload(s)),
+      'data_extra=' + lp.escape(JSON.stringify(Object.assign({ proto_type: 35 }, s)))
+    ];
+    return 'hep_proto_1_call ' + fields.join(',') + ' ' + (BigInt(ended) * 1000n + BigInt(i + 1) * 1000000n).toString();
+  });
 };
